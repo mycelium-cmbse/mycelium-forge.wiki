@@ -36,6 +36,13 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Forge's UI is Blazor Server, so the browser holds a SignalR circuit open over a
+        # WebSocket - without these, nginx never upgrades the connection and the client falls
+        # back to long-polling (slower, and noisy "WebSocket failed to connect" console warnings).
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
     }
 }
 ```
@@ -113,3 +120,4 @@ with `ufw status` (or your provider's firewall) that nothing else opened it.
 - **Container exits immediately** — `docker compose -f docker-compose.prod.yml --env-file .env.prod logs app`.
 - **502 from nginx** — the app container isn't up yet, or isn't listening on 8080; check `docker compose ps` and the app logs.
 - **Certificate not issuing** — DNS hasn't propagated yet, or port 80 isn't reachable (Certbot's HTTP-01 challenge needs it, even though the final traffic is on 443). `sudo certbot certificates` shows current cert status; `sudo certbot renew --dry-run` tests renewal without hitting rate limits.
+- **Dropdowns/dialogs/live updates feel sluggish, or the browser console shows "WebSocket failed to connect"** — nginx isn't forwarding the `Upgrade`/`Connection` headers, so the SignalR circuit falls back to long-polling instead of a WebSocket. Add the three `proxy_http_version`/`proxy_set_header Upgrade`/`proxy_set_header Connection` lines under [Reverse proxy](#reverse-proxy-for-tls) above, then `sudo nginx -t && sudo systemctl reload nginx`.
