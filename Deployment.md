@@ -49,21 +49,10 @@ sudo certbot --nginx -d forge.example.com
 
 Certbot adds the `listen 443 ssl` block, points it at the certificate, redirects port 80 to 443, and sets up automatic renewal (`certbot renew` via a systemd timer/cron it installs itself). Re-run `certbot --nginx -d forge.example.com` if you ever need to add another hostname.
 
-The `proxy_set_header X-Forwarded-Proto $scheme` line matters — see the known issue below.
-
-### ⚠️ Known issue: HTTPS redirect loop
-
-`Program.cs` enables `UseHttpsRedirection()` and `UseHsts()` for every non-Development environment,
-but does **not** register ASP.NET Core's `UseForwardedHeaders()` middleware. Once nginx (or any
-TLS-terminating proxy) forwards a request to the app as plain HTTP — which is correct, that's what
-"terminate TLS at the edge" means — the app has no way to know the original request arrived over
-HTTPS, sees plain HTTP, and immediately redirects to HTTPS itself. That redirect goes right back
-through the same proxy and loops.
-
-**This needs a small code fix before a real deployment will work**: register
-`ForwardedHeadersMiddleware` (`ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto`,
-with the proxy's address trusted) before `UseHttpsRedirection()`/`UseHsts()` in `Program.cs`. Not
-done as of this page being written — a first deploy behind a reverse proxy will otherwise loop.
+The `proxy_set_header X-Forwarded-Proto $scheme` line matters: the app trusts it (via
+`UseForwardedHeaders()` in `Program.cs`) to know a request already arrived over HTTPS, so it doesn't
+redirect it right back through the proxy. Without that header, every request loops
+(`ERR_TOO_MANY_REDIRECTS`) — see [Troubleshooting](#troubleshooting) below.
 
 ## Deploying
 
@@ -119,7 +108,7 @@ with `ufw status` (or your provider's firewall) that nothing else opened it.
 
 ## Troubleshooting
 
-- **Redirect loop / `ERR_TOO_MANY_REDIRECTS`** — see [Known issue](#️-known-issue-https-redirect-loop) above; the app needs `UseForwardedHeaders()` wired up.
+- **Redirect loop / `ERR_TOO_MANY_REDIRECTS`** — the proxy isn't sending `X-Forwarded-Proto`; check the `nginx` config under [Reverse proxy](#reverse-proxy-for-tls) above.
 - **`docker compose pull` fails with 401/403** — the GHCR package is private and the server isn't logged in; see [Prerequisites](#prerequisites-on-the-server).
 - **Container exits immediately** — `docker compose -f docker-compose.prod.yml --env-file .env.prod logs app`.
 - **502 from nginx** — the app container isn't up yet, or isn't listening on 8080; check `docker compose ps` and the app logs.
