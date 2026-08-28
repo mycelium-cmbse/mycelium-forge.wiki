@@ -2,8 +2,7 @@
 
 How to run Forge on a plain Linux VPS behind a reverse proxy. For seeing it running locally instead, see [[Quick Start]]; for how the image itself gets built and published, see [[Build and Release|Build-And-Release]].
 
-**Current state:** Forge is web-UI-only right now. The normal app startup path doesn't touch PostgreSQL, Garage or Keycloak at all, only the standalone `migrate` command reads a connection string, and there's nothing worth migrating yet. So this page describes deploying **one stateless container**. This will grow a database (and later Garage/Keycloak) as those land; this page should be
-updated alongside that. 
+**Current state:** the app's own startup path still doesn't touch PostgreSQL, Garage or Keycloak - only the standalone `migrate` command does. But a real PostgreSQL instance and the one-shot migrator are now part of this deployment (see [[Database]] for the schema, migrations and the roles involved), so this page describes **postgres + migrator + the app container**. Garage/Keycloak will join once the app consumes them; this page should be updated alongside that.
 
 ## Prerequisites on the server
 
@@ -17,8 +16,8 @@ updated alongside that.
 
 Two files, both at the repo root, are all a server needs (they don't require cloning the wholerepo, just copy these two over):
 
-- **`docker-compose.prod.yml`** — a single `app` service, pulling the published image from GHCR. Its port is bound to `127.0.0.1` only, since a reverse proxy on the same host is expected to   terminate TLS and forward to it.
-- **`.env.prod.example`** — template for `IMAGE`, `TAG` (the release to deploy) and `APP_PORT`.
+- **`docker-compose.prod.yml`** — `postgres`, a one-shot `migrator`, and `app`, pulling the published image from GHCR. `app`'s port is bound to `127.0.0.1` only, since a reverse proxy on the same host is expected to terminate TLS and forward to it. See [[Database]] for what the migrator does and which Postgres roles get created.
+- **`.env.prod.example`** — template for `IMAGE`, `TAG` (the release to deploy), `APP_PORT`, and the two Postgres role passwords (`POSTGRES_PASSWORD`, `FORGE_RUNTIME_PASSWORD`).
 
 ## Reverse proxy for TLS
 
@@ -66,12 +65,15 @@ redirect it right back through the proxy. Without that header, every request loo
 ```bash
 # On the server
 cp .env.prod.example .env.prod
-# edit .env.prod: set TAG to the release you want, e.g. TAG=v0.3.0
+# edit .env.prod: set TAG to the release you want (e.g. TAG=v0.3.0), and generate real values for
+# POSTGRES_PASSWORD and FORGE_RUNTIME_PASSWORD, e.g. `openssl rand -base64 32` for each
 vi .env.prod
 
 docker compose -f docker-compose.prod.yml --env-file .env.prod pull
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
 ```
+
+The `migrator` service applies the schema before `app` starts (`app` waits for it to complete successfully); see [[Database]] for what it does.
 
 Check it's up:
 

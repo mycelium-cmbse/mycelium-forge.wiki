@@ -1,0 +1,120 @@
+# Database
+
+How the PostgreSQL schema is shaped, how it gets applied to a real database, and which roles can connect. For running Forge against a real deployment, see [[Deployment]]; for the local dev stack, see [[Development Environment|Development-Environment]].
+
+**Note on this page vs. `docs/design.md`:** [`docs/design.md`](https://github.com/mycelium-cmbse/mycelium-forge/blob/development/docs/design.md)'s DD-18 argues specifically *against* a catch-all JSONB attribute column, reserving JSONB for per-format artefact manifests only. The schema described below — generated after that text was written — uses exactly the pattern DD-18 argues against, for every entity's scalar attributes. That's not yet reconciled; this page describes what's actually running today, not what DD-18 currently says should run. A follow-up will settle whether DD-18 gets superseded or the schema gets reworked.
+
+## Schema design
+
+Everything lives in one PostgreSQL schema, `"Forge"`.
+
+### The `Thing` table
+
+Every entity in the model — `Account`, `Package`, `Organization`, all of them — has a row in a single root table:
+
+```sql
+CREATE TABLE "Forge"."Thing" (
+    "id" uuid NOT NULL,
+    "classKind" text,
+    "data" JSONB,
+    PRIMARY KEY ("id")
+);
+```
+
+- **`classKind`** is a discriminator: which concrete class this row represents.
+- **`data`** holds *every scalar attribute of every class* — `Account.status`, `Thing.createdAt`/`modifiedAt`, everything that isn't a relationship to another entity. Nothing is broken out into typed columns.
+
+This table's shape isn't derived from the model at all — it's hardcoded directly into the generator's Handlebars template (`core-sql-schema-template.hbs`), unconditionally, for every class. The model's own `Thing` class actually declares `createdAt`, `modifiedAt` and `id` as attributes, but none of those become real columns; they're expected to live inside `data` instead.
+
+### Per-class tables
+
+Every other class gets its own table, but only for:
+- `"id"` (shared primary key with `Thing`)
+- Relationship-typed properties (references to other classes) — never scalar attributes
+
+For example:
+
+```sql
+CREATE TABLE "Forge"."Account" (
+    "id" uuid NOT NULL,
+    "forge" uuid NOT NULL,
+    "owner" uuid NOT NULL,
+    PRIMARY KEY ("id")
+);
+```
+
+`Account.status`, if it has one, is not a column here — it's a key inside `Thing.data` for the row sharing this `id`.
+
+### Generalization (inheritance)
+
+A class hierarchy like `Account → Scope → Namespace → Thing` becomes **one table per level**, all sharing the same `id` value, each independently foreign-keyed straight to `Thing.id`:
+
+```sql
+ALTER TABLE "Forge"."Account" ADD CONSTRAINT "Account_Thing_FK_Source"
+    FOREIGN KEY ("id") REFERENCES "Forge"."Thing" ("id") ON DELETE CASCADE ON UPDATE CASCADE DEFERRABLE;
+```
+
+Every subtype and base-class table has this same kind of FK to `Thing`, not to each other. Deleting the `Thing` row cascades to every table sharing that `id`, at every level, in one shot.
+
+### Composition vs. reference
+
+- A **composite** (owning) UML relationship becomes a foreign key with `ON DELETE CASCADE` — deleting the owner deletes what it owns.
+- A plain **reference** becomes a foreign key with no cascade (`NO ACTION`, the default) — you can't delete something that's still referenced elsewhere.
+
+### Many-to-many
+
+A many-to-many association becomes a junction table named `{Source}_{property}__{Target}`, e.g. `"Organization_administrator__Account"`, with a composite primary key and a cascading FK + index on each side.
+
+### Delete triggers (current behavior)
+
+Today, deleting a row directly from any non-`Thing` table also cleans up after itself via triggers: a `trg_thing_delete` trigger on every table deletes the matching `Thing` row, and for classes with a multi-level generalization chain, additional triggers (`namespace_delete()`, `scope_delete()`, `invitation_delete()`) walk up and delete sibling rows at each level too.
+
+[#125](https://github.com/mycelium-cmbse/mycelium-forge/issues/125) (open) proposes replacing this with a simpler model: make `Thing` the only table any role can `DELETE` from (enforced by `REVOKE`/`GRANT`, not triggers), since the downward `..._Thing_FK_Source ON DELETE CASCADE` chain already cleans up every level on its own once `Thing` is the only entry point. Not yet merged — the trigger-based behavior above is what's actually running.
+
+### Autovacuum
+
+Every table gets fixed-threshold autovacuum settings rather than PostgreSQL's default percentage-based ones:
+
+```sql
+ALTER TABLE "Forge"."Thing" SET (autovacuum_vacuum_scale_factor = 0.0);
+ALTER TABLE "Forge"."Thing" SET (autovacuum_vacuum_threshold = 2500);
+```
+
+This keeps vacuum/analyze frequent regardless of table size, rather than the default scaling with row count (which would vacuum a large, busy table less and less often relative to its write rate).
+
+### Where the schema comes from
+
+Generated by `Mycelium.Forge.Generator` (Handlebars templates) from `mycelium-forge.xmi` — the Enterprise Architect model, consumed via the `Mycelium.Model.Forge` NuGet package. Regenerating it is a `dotnet test` run of `Mycelium.Forge.Generator.Tests`; the output lands at `Mycelium.Forge.Generator.Tests/Expected/AutoGeneratedSqlSchema/schema.sql`.
+
+## How migrations work
+
+Migrations are applied by [DbUp](https://dbup.readthedocs.io/), not an ORM migration tool — see `Mycelium.Forge/Orm/Migrator.cs`. Numbered SQL scripts under `Mycelium.Forge/Orm/Migrations/` are embedded in the assembly and applied **in one transaction**, in filename order, tracked in a `schemaversions` table DbUp creates automatically.
+
+- **`Script0000_AdvisoryLock.sql`** takes a transaction-scoped Postgres advisory lock (`pg_advisory_xact_lock`) so two concurrent migrator invocations serialize instead of racing. A losing invocation blocks until the first commits, then finds a stale script list, hits a real SQL error re-applying already-applied DDL, and its whole transaction rolls back cleanly. It's safe to just retry — it applies nothing the second time.
+- **`Script0001_InitialSchema.sql`** *is* the generator's output — same "AUTOMATICALLY GENERATED, ANY MANUAL CHANGES WILL BE OVERWRITTEN" banner as `schema.sql`. It's the baseline, frozen as migration #1. Per `docs/design.md`'s DD-18, every schema change *after* this point is meant to be a hand-written delta in a new numbered script (`Script0002...`), never an edit to `Script0001` itself — a generator can emit the schema's current *state*, but not a safe *delta* from one state to the next (a diff can't tell a rename from a drop-and-add).
+- **A CI check that the migrations and the generated schema still agree** (build one database by replaying every migration, another from a fresh `schema.sql`, and fail if they differ) is called for by DD-18 and tracked as implementation-plan item **A-07** — **not implemented yet**. Nothing currently stops the two from silently drifting apart.
+
+**Running it:** `dotnet Mycelium.Forge.dll migrate` — an explicit, one-shot command, never something every replica runs at its own startup. It reads a connection string from `DatabaseConnection` config (env vars in Docker) or `ConnectionStrings:Default`.
+
+- **Dev** (`docker-compose.yml`): the `migrator` service runs this once, and `app`/`workspace` wait for it to complete successfully before starting.
+- **Prod** (`docker-compose.prod.yml`): same shape, added in [#126](https://github.com/mycelium-cmbse/mycelium-forge/issues/126) — before that, production had no database wiring at all.
+
+## Accounts used to access the database
+
+Two Postgres roles exist, both created when the `postgres` container first initializes (via `docker/postgres/00-create-roles.sh`, a `docker-entrypoint-initdb.d` script):
+
+| Role | Used by | Privileges |
+|---|---|---|
+| `forge` | The one-shot `migrator` | Full — it's the role the Postgres image bootstraps from `POSTGRES_USER`, owns the `Forge` schema and everything in it (it's the role that ran the DDL) |
+| `forge_runtime` | Nothing yet | Can log in, but **has no grants on anything** — no `GRANT` has been issued to it yet |
+
+`forge_runtime` exists ahead of having a consumer: `Program.cs`'s normal (non-`migrate`) startup path doesn't open a database connection at all today, so there's no runtime query code to wire it into yet. #125 (open) is where its actual privilege model gets defined — `REVOKE DELETE` on every table except `Thing`, `GRANT DELETE` only there, so deleting anything always goes through `Thing` and its cascading FKs.
+
+**Passwords, and why they're not in the repo:**
+- **Dev** — fixed, checked-in, throwaway values directly in `docker-compose.yml` (that file says so at the top: every credential in it is dev-only and never used elsewhere).
+- **Prod** — generated by the operator (`openssl rand -base64 32`) into `.env.prod`, which is gitignored (`.gitignore` excludes `.env.*`, with an explicit exception for `.env.*.example` templates). See [[Deployment]] for the full setup.
+
+## Related issues
+
+- [#125](https://github.com/mycelium-cmbse/mycelium-forge/issues/125) — replace the delete-trigger cascade with `Thing`-only deletes via `REVOKE`/`GRANT`; add indexes for querying `Thing.data`'s JSONB attributes.
+- [#126](https://github.com/mycelium-cmbse/mycelium-forge/issues/126) — provision `forge_runtime`, wire up production Postgres/migrator (closed, shipped in [#127](https://github.com/mycelium-cmbse/mycelium-forge/pull/127)).

@@ -20,6 +20,7 @@ Forge is deployable standalone, it ships its own identity provider (Keycloak) an
 - **[[Developers Experience|Developers-Experience]]**: how contributions, CI and code review work.
 - **[[Build and Release|Build-And-Release]]**: how the container image gets built and published.
 - **[[Deployment]]**: running Forge on your own server.
+- **[[Database]]**: the PostgreSQL schema, how migrations are applied, and which roles can connect.
 - **[[SBOM]]**: the Software Bill of Materials shipped with every image.
 
 For the full architecture and the reasoning behind it, see [`docs/design.md`](https://github.com/mycelium-cmbse/mycelium-forge/blob/development/docs/design.md) in the repository; this wiki gives the practical, day-to-day view; that document is the record of
